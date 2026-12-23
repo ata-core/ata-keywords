@@ -256,7 +256,7 @@ function ok(name, cond) {
 // order, with the same paths, for every schema and value; seeded random
 // schemas and values over the shapes the ops branch on hold them together.
 {
-  const { compileNode, runOps, buildErrorsSource } = require('./index.js')._internals
+  const { compileSchema, runOps, buildErrorsSource } = require('./index.js')._internals
   // xorshift: a plain LCG's low bits cycle quickly and would starve the choices.
   let seed = 0x6b77
   const rnd = (n) => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) % n }
@@ -287,14 +287,14 @@ function ok(name, cond) {
   }
   let compared = 0, withErrors = 0
   for (let i = 0; i < 400; i++) {
-    const ops = compileNode(genSchema(3))
-    if (ops.length === 0) continue
-    const compiled = buildErrorsSource(ops)
+    const c = compileSchema(genSchema(3), [])
+    if (c.ops.length === 0) continue
+    const compiled = buildErrorsSource(c)
     assert.ok(compiled, 'the error walk compiles')
     for (let j = 0; j < 25; j++) {
       const value = genValue(3)
       const ref = []
-      runOps(value, ops, '', ref)
+      runOps(value, c.ops, '', ref, c.defs)
       const got = compiled(value)
       assert.deepStrictEqual(got, ref.length > 0 ? ref : null)
       compared++
@@ -336,8 +336,8 @@ function ok(name, cond) {
     const C = src.constructors.map((n) => globalThis[n])
     const named = (l, v) => v.map((_, i) => 'const ' + l + i + '=' + l.toUpperCase() + '[' + i + '];').join('')
     return {
-      check: new Function('C', named('c', C) + 'return function(d){' + src.check + '}')(C),
-      errors: new Function('C', 'T', 'mk', named('c', C) + named('t', src.types) + 'return function(d){' + src.errors + '}')(C, src.types, makeError),
+      check: new Function('C', named('c', C) + src.checkDefs + 'return function(d){' + src.check + '}')(C),
+      errors: new Function('C', 'T', 'mk', named('c', C) + named('t', src.types) + src.errorsDefs + 'return function(d){' + src.errors + '}')(C, src.types, makeError),
     }
   }
   const schema = { properties: { at: { instanceof: 'Date' }, k: { typeof: ['string', 'bigint'] }, list: { items: { properties: { r: { instanceof: ['RegExp', 'Date'] } } } }, pair: { prefixItems: [{}, { instanceof: 'Map' }] } } }
@@ -362,6 +362,37 @@ function ok(name, cond) {
   CONSTRUCTORS.Date = class Mine {}
   ok('a replaced constructor is refused', typeof keywordSource({ instanceof: 'Date' }).refused === 'string')
   CONSTRUCTORS.Date = D
+}
+
+// What a $ref can mean, names nobody has, and the pointer of an error.
+{
+  const D = { instanceof: 'Date' }
+  const throwsBy = (name, make, doc, text) => {
+    const v = make()
+    for (const call of ['validate', 'isValidObject']) {
+      assert.throws(() => { const r = v[call](doc); return r.valid }, (e) => e instanceof TypeError && e.message.includes(text), name)
+    }
+    ok(name + ' throws on every call', true)
+  }
+  throwsBy('anyOf', () => withKeywords(new Validator({ properties: { a: { anyOf: [D, { type: 'object' }] } } })), { a: {} }, '"#/properties/a/anyOf/0"')
+  throwsBy('a keyword behind an $anchor', () => withKeywords(new Validator({ $ref: '#here', $defs: { d: { $anchor: 'here', instanceof: 'Date' } } })), {}, '"#here"')
+  throwsBy('a keyword in another document', () => withKeywords(new Validator({ $ref: 'https://a.test/d' }, { schemas: [{ $id: 'https://a.test/d', instanceof: 'Date' }] })), {}, 'https://a.test/d')
+  throwsBy('a name that is no constructor', () => withKeywords(new Validator({ properties: { a: { instanceof: 'Dat' } } })), {}, 'Dat')
+  throwsBy('a name every object has', () => withKeywords(new Validator({ properties: { a: { instanceof: 'toString' } } })), {}, 'toString')
+  const plainRef = withKeywords(new Validator({ properties: { a: { $ref: '#here' }, b: D }, $defs: { d: { $anchor: 'here', type: 'object' } } }))
+  ok('an $anchor with no keyword behind it is no matter', plainRef.isValidObject({ a: {} }) && !plainRef.isValidObject({ b: {} }))
+  const unused = withKeywords(new Validator({ type: 'object', $defs: { d: { anyOf: [D] } } }))
+  ok('a definition nothing refers to is no matter', unused.isValidObject({}))
+  const esc = withKeywords(new Validator({ properties: { 'a/b~c': D }, additionalProperties: D })).validate({ 'a/b~c': {}, 'd/e': 1 })
+  ok('instancePath is a JSON pointer', esc.errors.map((e) => e.instancePath).join() === '/a~1b~0c,/d~1e')
+  const { CONSTRUCTORS } = require('./index.js')
+  const B = CONSTRUCTORS.Buffer
+  CONSTRUCTORS.Buffer = undefined
+  const buf = withKeywords(new Validator({ properties: { a: { instanceof: 'Buffer' } } }))
+  ok('where there is no Buffer, nothing is one', buf.isValidObject({}) && !buf.isValidObject({ a: {} }) && buf.validate({ a: 1 }).errors[0].keyword === 'instanceof')
+  CONSTRUCTORS.Buffer = B
+  const { keywordSource } = require('./build.js')
+  ok('build refuses what the runtime refuses', [{ anyOf: [D] }, { instanceof: 'Dat' }, { allOf: [{ instanceof: 'Mine' }] }].every((s) => typeof keywordSource(s).refused === 'string'))
 }
 
 console.log('ata-keywords: ' + passed + ' assertions passed')
