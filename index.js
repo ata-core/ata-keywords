@@ -362,7 +362,10 @@ function installEntries(validator, make, shouldWrap, skip) {
     const name = ENTRIES[i][0]
     if (skip && skip.has(name)) continue
     const own = Object.getOwnPropertyDescriptor(validator, name)
-    const desc = own || (proto ? Object.getOwnPropertyDescriptor(proto, name) : undefined)
+    // Up the whole chain: ata-validator/v2/verdict-core exports a subclass,
+    // whose own prototype holds none of these, and no entry point was wrapped.
+    let desc = own
+    for (let p = proto; !desc && p; p = Object.getPrototypeOf(p)) desc = Object.getOwnPropertyDescriptor(p, name)
     if (!desc) continue
     const value = 'value' in desc ? desc.value : undefined
     if (value !== undefined && typeof value !== 'function') continue
@@ -418,11 +421,14 @@ function installEntries(validator, make, shouldWrap, skip) {
   }
 
   for (const [name, slot] of slots) {
-    const wrapper = make(name, (data) => slot.impl(data))
+    // On the validator, not on the slot: the 2.0 entries of ata-validator
+    // have plain methods that read `this`, where 1.x binds closures.
+    const plain = (data) => slot.impl.call(validator, data)
+    const wrapper = make(name, plain)
     slot.call = function (data) {
       // A nested call the validator makes into itself has already been through
       // the keywords; give it the plain implementation.
-      if (state.depth > 0) return slot.impl(data)
+      if (state.depth > 0) return plain(data)
       state.depth++
       try {
         return wrapper(data)
