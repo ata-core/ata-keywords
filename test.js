@@ -304,4 +304,28 @@ function ok(name, cond) {
   ok('compiled keyword errors match runOps on ' + compared + ' values', compared > 2000 && withErrors > 500)
 }
 
+// A validator whose entry points are plain methods that read `this`, on a
+// class or on the class it extends, as the 2.0 entries of ata-validator have
+// them. The keyword was not checked there: no error, every value taken.
+{
+  class Plain {
+    constructor(schema) { this._schemaObj = schema; this._engine = new Validator(schema) }
+    validate(data) { return this._engine.validate(data) }
+    isValidObject(data) { return this._engine.isValidObject(data) }
+    validateJSON(text) { return this.validate(JSON.parse(text)) }
+    isValidJSON(text) { return this.isValidObject(JSON.parse(text)) }
+  }
+  class Sub extends Plain {}
+  for (const Class of [Plain, Sub]) {
+    const v = withKeywords(new Class({ type: 'object', properties: { d: { type: 'object', instanceof: 'Date' } } }))
+    const n = Class.name + ': '
+    ok(n + 'accepts', v.validate({ d: new Date() }).valid && v.isValidObject({ d: new Date() }))
+    ok(n + 'validate refuses', v.validate({ d: {} }).errors[0].keyword === 'instanceof')
+    ok(n + 'isValidObject refuses', v.isValidObject({ d: {} }) === false)
+    ok(n + 'validateJSON refuses', v.validateJSON('{"d":{}}').valid === false)
+    ok(n + 'isValidJSON refuses', v.isValidJSON('{"d":{}}') === false)
+    ok(n + 'the schema still answers', v.validate({ d: 'x' }).valid === false && v.validate(5).valid === false)
+  }
+}
+
 console.log('ata-keywords: ' + passed + ' assertions passed')
