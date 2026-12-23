@@ -7,8 +7,12 @@ export type KeywordSource =
       constructors: string[]
       /** Function body over `d`: true where the keywords hold. */
       check: string
+      /** The functions `check` calls, declared. */
+      checkDefs: string
       /** Function body over `d`, `mk` and `t<i>`: the errors, or null. */
       errors: string
+      /** The functions `errors` calls, declared; a scope apart from checkDefs. */
+      errorsDefs: string
       /** `types[i]` is the list the error text names `t<i>`. */
       types: string[][]
     }

@@ -38,41 +38,230 @@ const CONSTRUCTORS = {
   ArrayBuffer,
 }
 
-// Compile-time: turn a schema node into a flat list of ops that validate a
-// single value. Properties with instanceof/typeof become leaf ops; nested
-// objects (properties), array items, and tuple prefixItems recurse. A schema
-// node with no custom keywords anywhere under it produces no ops, so standard
-// properties stay zero-overhead.
-function compileNode(schema) {
-  const ops = []
-  if (!schema || typeof schema !== 'object') return ops
+// Where the keywords are looked for. This package answers after the schema
+// has: a value passes when the schema takes it and the check here does. So a
+// keyword can be checked wherever the schema's own answer needs the subschema
+// to hold, with nothing deciding in between: `properties`, `items`,
+// `prefixItems`, `additionalProperties`, `dependentSchemas`, `allOf`, `$ref`.
+// Under `anyOf`, `oneOf`, `not`, `if` and the like a failing keyword would
+// change which branch holds, and that is the engine's to say. A keyword there
+// is refused, by a TypeError that names the place, and never skipped.
+const BRANCHING = {
+  anyOf: 'list', oneOf: 'list', not: 'one', contains: 'one', propertyNames: 'one',
+  patternProperties: 'map', unevaluatedProperties: 'one', unevaluatedItems: 'one',
+  propertyDependencies: 'maps',
+}
+const isNode = (s) => s !== null && typeof s === 'object' && !Array.isArray(s)
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+const pointer = (key) => String(key).replace(/~/g, '~0').replace(/\//g, '~1')
 
-  if (schema.instanceof) {
-    const types = Array.isArray(schema.instanceof) ? schema.instanceof : [schema.instanceof]
-    const ctors = types.map((t) => CONSTRUCTORS[t]).filter(Boolean)
-    if (ctors.length > 0) ops.push({ type: 'instanceof', ctors, types })
+// Whether the text of a schema can hold a keyword at all: a cheap no for the
+// schemas that have none.
+function mentions(value, seen) {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return false
+  seen.add(value)
+  if (value.instanceof || value.typeof) return true
+  for (const k of Object.keys(value)) if (mentions(value[k], seen)) return true
+  return false
+}
+
+// Compile-time: turn a schema into a list of ops that validate a single value.
+// `instanceof` and `typeof` become leaf ops, the places above recurse. A schema
+// with no custom keyword produces no ops, so it stays zero-overhead. A schema
+// that refers to itself has the repeated part in `defs`, which `call` ops name.
+// `docs` are the other documents a $ref may reach. Returns
+// { ops, defs, refused }, `refused` the reason a keyword cannot be checked.
+function compileSchema(root, docs) {
+  const others = docs || []
+  const none = { ops: [], defs: [], refused: null }
+  if (!isNode(root)) return none
+  if (!mentions(root, new Set()) && !others.some((d) => mentions(d, new Set()))) return none
+
+  // Drafts up to 7 read nothing beside a $ref. ata's Node entry hands over
+  // the schema already rewritten to the newer names; the others hand it over
+  // as it was written.
+  const old = typeof root.$schema === 'string' && /draft-0[3-7]/.test(root.$schema)
+  const idOf = (s) => {
+    const id = typeof s.$id === 'string' ? s.$id : old && typeof s.id === 'string' ? s.id : null
+    return id !== null && id[0] !== '#' ? id : null
   }
-  if (schema.typeof) {
-    const types = Array.isArray(schema.typeof) ? schema.typeof : [schema.typeof]
-    ops.push({ type: 'typeof', types })
-  }
-  if (schema.properties) {
-    for (const [key, prop] of Object.entries(schema.properties)) {
-      const child = compileNode(prop)
-      if (child.length > 0) ops.push({ type: 'prop', key, ops: child })
+  let refused = null
+  const refuse = (why) => { if (refused === null) refused = why }
+
+  // The subschemas of a node, each as [subschema, pointer below the node, kind].
+  // kind: 'here' the same value and always; 'child' a value below, always;
+  // 'branch' anything the engine decides on.
+  const parts = (s) => {
+    if (old && typeof s.$ref === 'string') return []
+    const out = []
+    const add = (sub, at, kind) => { if (isNode(sub)) out.push([sub, at, kind]) }
+    const map = (name, kind) => { if (isNode(s[name])) for (const k of Object.keys(s[name])) add(s[name][k], '/' + name + '/' + pointer(k), kind) }
+    const list = (name, kind) => { if (Array.isArray(s[name])) s[name].forEach((x, i) => add(x, '/' + name + '/' + i, kind)) }
+    map('properties', 'child')
+    list('prefixItems', 'child')
+    list('items', 'child')
+    add(s.items, '/items', 'child')
+    if (Array.isArray(s.items)) add(s.additionalItems, '/additionalItems', 'child')
+    // Which keys are left for it follows from the engine's reading of the
+    // patterns where there are any.
+    add(s.additionalProperties, '/additionalProperties', isNode(s.patternProperties) && Object.keys(s.patternProperties).length > 0 ? 'branch' : 'child')
+    list('allOf', 'here')
+    map('dependentSchemas', 'here')
+    map('dependencies', 'here')
+    for (const name of Object.keys(BRANCHING)) {
+      const form = BRANCHING[name]
+      if (form === 'one') add(s[name], '/' + name, 'branch')
+      else if (form === 'list') list(name, 'branch')
+      else if (form === 'map') map(name, 'branch')
+      else if (isNode(s[name])) for (const k of Object.keys(s[name])) if (isNode(s[name][k])) for (const v of Object.keys(s[name][k])) add(s[name][k][v], '/' + name + '/' + pointer(k) + '/' + pointer(v), 'branch')
     }
+    if (s.if !== undefined) for (const name of ['if', 'then', 'else']) add(s[name], '/' + name, 'branch')
+    return out
   }
-  // Single-schema array items: same check applies to every element.
-  if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
-    const item = compileNode(schema.items)
-    if (item.length > 0) ops.push({ type: 'items', ops: item })
+  const bearing = (s) => !!(s.instanceof || s.typeof) && !(old && typeof s.$ref === 'string')
+
+  // Every node with a name of its own, in this document and the others: what
+  // a $ref that is not a pointer can mean.
+  let named = null
+  const collect = () => {
+    if (named !== null) return named
+    named = others.filter(isNode)
+    const seen = new Set()
+    const visit = (v) => {
+      if (v === null || typeof v !== 'object' || seen.has(v)) return
+      seen.add(v)
+      if (isNode(v) && (idOf(v) !== null || typeof v.$id === 'string' || typeof v.$anchor === 'string' || typeof v.$dynamicAnchor === 'string' || v.$recursiveAnchor === true)) named.push(v)
+      for (const k of Object.keys(v)) visit(v[k])
+    }
+    visit(root)
+    return named
   }
-  // Tuple form: a per-position schema list.
-  if (Array.isArray(schema.prefixItems)) {
-    const tuple = schema.prefixItems.map(compileNode)
+
+  // A pointer is read from the resource it stands in; undefined where it does
+  // not lead to a subschema of that resource.
+  const follow = (ref, base) => {
+    if (ref === '#') return base
+    if (ref.slice(0, 2) !== '#/') return undefined
+    let at = base
+    let text
+    try { text = decodeURIComponent(ref.slice(2)) } catch { return undefined }
+    for (const raw of text.split('/')) {
+      let key = raw.replace(/~1/g, '/').replace(/~0/g, '~')
+      if (at === null || typeof at !== 'object') return undefined
+      if (at !== base && isNode(at) && idOf(at) !== null) return undefined
+      if (!own(at, key) && key === 'definitions' && own(at, '$defs')) key = '$defs'
+      if (!own(at, key)) return undefined
+      at = at[key]
+    }
+    if (typeof at === 'boolean') return at
+    if (!isNode(at) || (at !== base && idOf(at) !== null)) return undefined
+    return at
+  }
+
+  // Whether a keyword is anywhere the engine can get to from a node.
+  const reaches = (node, base, seen) => {
+    if (seen.has(node)) return false
+    seen.add(node)
+    if (node !== base && idOf(node) !== null) base = node
+    if (bearing(node)) return true
+    for (const [sub] of parts(node)) if (reaches(sub, base, seen)) return true
+    return refsOf(node).some(([name, ref]) => {
+      const to = name === '$ref' ? follow(ref, base) : undefined
+      if (to !== undefined) return isNode(to) && reaches(to, base, seen)
+      return unnamed(ref, seen)
+    })
+  }
+  const refsOf = (s) => ['$ref', '$dynamicRef', '$recursiveRef'].filter((n) => typeof s[n] === 'string').map((n) => [n, s[n]])
+  // A reference that is not a pointer in its own resource: it may mean any
+  // named node, or, for a pointer that was not followed, any node at all.
+  const unnamed = (ref, seen) => {
+    if (collect().some((n) => reaches(n, n, seen))) return true
+    return /^#(\/|$)/.test(ref) && mentions(root, new Set())
+  }
+
+  // The ops for a value held to `node`: its own keywords and those of every
+  // subschema held to the same value. `held` are the nodes already being read
+  // for this value; reading one twice adds nothing, and would not end.
+  const here = (node, base, at, held) => {
+    const ops = []
+    if (held.includes(node)) return ops
+    const now = held.concat(node)
+    if (node !== base && idOf(node) !== null) base = node
+    if (bearing(node)) {
+      if (node.instanceof) {
+        const types = Array.isArray(node.instanceof) ? node.instanceof : [node.instanceof]
+        const known = types.filter((t) => own(CONSTRUCTORS, t))
+        if (known.length === 0) refuse('instanceof at "#' + at + '" names no constructor in CONSTRUCTORS: ' + types.join(', '))
+        // A name the platform has no constructor for (Buffer in a browser)
+        // stays in the error; no value is an instance of it.
+        ops.push({ type: 'instanceof', ctors: known.map((t) => CONSTRUCTORS[t]).filter(Boolean), types })
+      }
+      if (node.typeof) ops.push({ type: 'typeof', types: Array.isArray(node.typeof) ? node.typeof : [node.typeof] })
+    }
+    for (const [name, ref] of refsOf(node)) {
+      const to = name === '$ref' ? follow(ref, base) : undefined
+      if (to !== undefined) { if (isNode(to)) ops.push(...here(to, base, ref.slice(1), now)) } else if (unnamed(ref, new Set())) refuse('a custom keyword may stand behind ' + name + ' "' + ref + '" at "#' + at + '", which this package does not follow; write the $ref as a pointer in the same schema, "#/..."')
+    }
+    if (old && typeof node.$ref === 'string') return ops
+    for (const [sub, below, kind] of parts(node)) {
+      if (kind === 'branch' && reaches(sub, base, new Set())) {
+        refuse('instanceof and typeof are not checked under "' + below.split('/')[1] + '", and a schema has one at or behind "#' + at + below + '"')
+      }
+    }
+    if (Array.isArray(node.allOf)) node.allOf.forEach((s, i) => { if (isNode(s)) ops.push(...here(s, base, at + '/allOf/' + i, now)) })
+    for (const name of ['dependentSchemas', 'dependencies']) {
+      if (!isNode(node[name])) continue
+      for (const key of Object.keys(node[name])) {
+        const s = node[name][key]
+        if (!isNode(s)) continue
+        const list = here(s, base, at + '/' + name + '/' + pointer(key), now)
+        if (list.length > 0) ops.push({ type: 'has', key, ops: list })
+      }
+    }
+    if (isNode(node.properties)) {
+      for (const key of Object.keys(node.properties)) {
+        const list = child(node.properties[key], base, at + '/properties/' + pointer(key))
+        if (list.length > 0) ops.push({ type: 'prop', key, ops: list })
+      }
+    }
+    if (isNode(node.additionalProperties) && !(isNode(node.patternProperties) && Object.keys(node.patternProperties).length > 0)) {
+      const list = child(node.additionalProperties, base, at + '/additionalProperties')
+      if (list.length > 0) ops.push({ type: 'additional', names: isNode(node.properties) ? Object.keys(node.properties) : [], ops: list })
+    }
+    // The leading items by position, then one schema for those after them, as
+    // `prefixItems` and `items`, or `items` and `additionalItems` before 2020-12.
+    const [lead, rest, restAt] = Array.isArray(node.items) ? [node.items, node.additionalItems, '/additionalItems'] : [Array.isArray(node.prefixItems) ? node.prefixItems : [], node.items, '/items']
+    const tuple = lead.map((s, i) => child(s, base, at + (lead === node.items ? '/items/' : '/prefixItems/') + i))
     if (tuple.some((o) => o.length > 0)) ops.push({ type: 'prefixItems', tuple })
+    const item = child(rest, base, at + restAt)
+    if (item.length > 0) ops.push({ type: 'items', from: lead.length, ops: item })
+    return ops
   }
-  return ops
+
+  // The ops for a value below: read once per node, and called by name where a
+  // schema comes back to one it is still reading.
+  const defs = []
+  const state = new Map()
+  const callTo = (s) => { if (s.id === null) { s.id = defs.length; defs.push(s) } return [{ type: 'call', id: s.id }] }
+  const child = (node, base, at) => {
+    if (!isNode(node)) return []
+    // A node that is only a pointer is its target, so a list and the schema
+    // it repeats are one.
+    const known = state.get(node)
+    if (known) return known.ops === null || !known.ops.every((o) => o.type === 'instanceof' || o.type === 'typeof') ? callTo(known) : known.ops
+    const s = { id: null, ops: null }
+    state.set(node, s)
+    s.ops = here(node, base, at, [])
+    return s.id === null ? s.ops : [{ type: 'call', id: s.id }]
+  }
+  const ops = child(root, root, '')
+
+  // A part that refers to itself and has no keyword drops out.
+  const live = new Set()
+  const bears = (list) => list.some((o) => o.type === 'instanceof' || o.type === 'typeof' || (o.type === 'call' ? live.has(o.id) : o.type === 'prefixItems' ? o.tuple.some(bears) : bears(o.ops)))
+  for (let grew = true; grew;) { grew = false; defs.forEach((d, i) => { if (!live.has(i) && bears(d.ops)) { live.add(i); grew = true } }) }
+  const strip = (list) => list.filter((o) => bears([o])).map((o) => o.type === 'prefixItems' ? { type: o.type, tuple: o.tuple.map(strip) } : o.ops ? { ...o, ops: strip(o.ops) } : o)
+  return { ops: strip(ops), defs: defs.map((d) => strip(d.ops)), refused }
 }
 
 // Errors are built at failure time, not compile time: the valid path never
@@ -88,7 +277,9 @@ function makeError(keyword, path, types) {
   }
 }
 
-function runOps(value, ops, path, errors) {
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+function runOps(value, ops, path, errors, defs) {
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i]
     if (op.type === 'instanceof') {
@@ -108,21 +299,29 @@ function runOps(value, ops, path, errors) {
       // constrains present values.
       if (value && typeof value === 'object') {
         const v = value[op.key]
-        if (v !== undefined) runOps(v, op.ops, path + '/' + op.key, errors)
+        if (v !== undefined) runOps(v, op.ops, path + '/' + pointer(op.key), errors, defs)
       }
     } else if (op.type === 'items') {
       if (Array.isArray(value)) {
-        for (let k = 0; k < value.length; k++) {
-          runOps(value[k], op.ops, path + '/' + k, errors)
+        for (let k = op.from; k < value.length; k++) {
+          runOps(value[k], op.ops, path + '/' + k, errors, defs)
         }
       }
     } else if (op.type === 'prefixItems') {
       if (Array.isArray(value)) {
         const n = op.tuple.length < value.length ? op.tuple.length : value.length
         for (let k = 0; k < n; k++) {
-          if (op.tuple[k].length > 0) runOps(value[k], op.tuple[k], path + '/' + k, errors)
+          if (op.tuple[k].length > 0) runOps(value[k], op.tuple[k], path + '/' + k, errors, defs)
         }
       }
+    } else if (op.type === 'additional') {
+      if (isObject(value)) {
+        for (const k of Object.keys(value)) if (!op.names.includes(k)) runOps(value[k], op.ops, path + '/' + pointer(k), errors, defs)
+      }
+    } else if (op.type === 'has') {
+      if (isObject(value) && own(value, op.key) && value[op.key] !== undefined) runOps(value, op.ops, path, errors, defs)
+    } else if (op.type === 'call') {
+      runOps(value, defs[op.id], path, errors, defs)
     }
   }
 }
@@ -131,7 +330,13 @@ function runOps(value, ops, path, errors) {
 // boolean and allocates nothing, so a value that satisfies the keywords costs
 // only the property reads it takes to reach them. The error walk above runs
 // only after this one has said no.
-function buildCheck(ops) {
+function buildCheck(ops, defs) {
+  const built = []
+  const def = (id) => built[id] || (built[id] = closures(defs[id], def))
+  return closures(ops, def)
+}
+
+function closures(ops, def) {
   const checks = []
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i]
@@ -159,21 +364,22 @@ function buildCheck(ops) {
       }
     } else if (op.type === 'prop') {
       const key = op.key
-      const child = buildCheck(op.ops)
+      const child = closures(op.ops, def)
       checks.push((v) => {
         if (v === null || typeof v !== 'object') return true
         const inner = v[key]
         return inner === undefined ? true : child(inner)
       })
     } else if (op.type === 'items') {
-      const child = buildCheck(op.ops)
+      const child = closures(op.ops, def)
+      const from = op.from
       checks.push((v) => {
         if (!Array.isArray(v)) return true
-        for (let k = 0; k < v.length; k++) if (!child(v[k])) return false
+        for (let k = from; k < v.length; k++) if (!child(v[k])) return false
         return true
       })
     } else if (op.type === 'prefixItems') {
-      const tuple = op.tuple.map((o) => (o.length > 0 ? buildCheck(o) : null))
+      const tuple = op.tuple.map((o) => (o.length > 0 ? closures(o, def) : null))
       checks.push((v) => {
         if (!Array.isArray(v)) return true
         const n = tuple.length < v.length ? tuple.length : v.length
@@ -183,6 +389,21 @@ function buildCheck(ops) {
         }
         return true
       })
+    } else if (op.type === 'additional') {
+      const child = closures(op.ops, def)
+      const names = op.names
+      checks.push((v) => {
+        if (!isObject(v)) return true
+        for (const k of Object.keys(v)) if (!names.includes(k) && !child(v[k])) return false
+        return true
+      })
+    } else if (op.type === 'has') {
+      const child = closures(op.ops, def)
+      const key = op.key
+      checks.push((v) => !isObject(v) || !own(v, key) || v[key] === undefined || child(v))
+    } else if (op.type === 'call') {
+      const id = op.id
+      checks.push((v) => def(id)(v))
     }
   }
   if (checks.length === 1) return checks[0]
@@ -197,7 +418,13 @@ function buildCheck(ops) {
 // property reads, and the constructors become locals, so a call runs straight
 // through with no dispatch and no closure per node. Environments that block
 // code generation fall back to buildCheck above, which answers identically.
-function checkText(ops) {
+// Pieces of source both emitters write.
+const eachKey = (expr, k, names) => 'if(' + objectText(expr) + ')for(const ' + k + ' of Object.keys(' + expr + ')){' +
+  (names.length > 0 ? 'if(' + names.map((x) => k + '===' + JSON.stringify(x)).join('||') + ')continue\n' : '')
+const objectText = (expr) => expr + '!==null&&typeof ' + expr + "==='object'&&!Array.isArray(" + expr + ')'
+const hasKey = (expr, key) => 'if(' + objectText(expr) + '&&Object.prototype.hasOwnProperty.call(' + expr + ',' + JSON.stringify(key) + ')&&' + expr + '[' + JSON.stringify(key) + ']!==undefined)'
+
+function checkText({ ops, defs }) {
   const ctors = []
   let n = 0
   const name = () => '_' + n++
@@ -213,7 +440,7 @@ function checkText(ops) {
     for (let i = 0; i < list.length; i++) {
       const op = list[i]
       if (op.type === 'instanceof') {
-        const test = op.ctors.map((C) => expr + ' instanceof ' + ctorRef(C)).join('||')
+        const test = op.ctors.map((C) => expr + ' instanceof ' + ctorRef(C)).join('||') || 'false'
         out += 'if(!(' + test + '))return false\n'
       } else if (op.type === 'typeof') {
         const test = op.types.map((t) => 'typeof ' + expr + '===' + JSON.stringify(t)).join('||')
@@ -227,7 +454,7 @@ function checkText(ops) {
         const k = name()
         const e = name()
         out += 'if(Array.isArray(' + expr + ')){'
-        out += 'for(let ' + k + '=0;' + k + '<' + expr + '.length;' + k + '++){'
+        out += 'for(let ' + k + '=' + op.from + ';' + k + '<' + expr + '.length;' + k + '++){'
         out += 'const ' + e + '=' + expr + '[' + k + ']\n' + emit(op.ops, e) + '}}\n'
       } else if (op.type === 'prefixItems') {
         for (let j = 0; j < op.tuple.length; j++) {
@@ -236,20 +463,30 @@ function checkText(ops) {
           out += 'if(Array.isArray(' + expr + ')&&' + expr + '.length>' + j + '){'
           out += 'const ' + e + '=' + expr + '[' + j + ']\n' + emit(op.tuple[j], e) + '}\n'
         }
+      } else if (op.type === 'additional') {
+        const k = name()
+        const e = name()
+        out += eachKey(expr, k, op.names) + 'const ' + e + '=' + expr + '[' + k + ']\n' + emit(op.ops, e) + '}\n'
+      } else if (op.type === 'has') {
+        out += hasKey(expr, op.key) + '{\n' + emit(op.ops, expr) + '}\n'
+      } else if (op.type === 'call') {
+        out += 'if(!r' + op.id + '(' + expr + '))return false\n'
       }
     }
     return out
   }
 
-  return { ctors, body: emit(ops, 'd') + 'return true\n' }
+  const body = emit(ops, 'd') + 'return true\n'
+  const own = defs.map((list, i) => list.length > 0 ? 'function r' + i + '(d){\n' + emit(list, 'd') + 'return true\n}\n' : '').join('')
+  return { ctors, body, defs: own }
 }
 
-function buildSource(ops) {
-  const { ctors, body } = checkText(ops)
+function buildSource(compiled) {
+  const { ctors, body, defs } = checkText(compiled)
   const head = ctors.map((_, i) => 'const c' + i + '=C[' + i + ']').join('\n')
   try {
     // eslint-disable-next-line no-new-func
-    const make = new Function('C', head + '\nreturn function(d){\n' + body + '}')
+    const make = new Function('C', head + '\n' + defs + 'return function(d){\n' + body + '}')
     return make(ctors)
   } catch {
     // Content-Security-Policy, or any other place new Function is refused.
@@ -263,7 +500,7 @@ function buildSource(ops) {
 // dozen nested values was most of what reading the keyword errors cost. Here
 // the path is a list of literal parts and loop indexes that is only joined
 // when an error is pushed. The output is runOps' output, error for error.
-function errorsText(ops) {
+function errorsText({ ops, defs }) {
   const ctors = []
   const typeLists = []
   let n = 0
@@ -295,7 +532,7 @@ function errorsText(ops) {
     for (let i = 0; i < list.length; i++) {
       const op = list[i]
       if (op.type === 'instanceof') {
-        const test = op.ctors.map((C) => expr + ' instanceof ' + ctorRef(C)).join('||')
+        const test = op.ctors.map((C) => expr + ' instanceof ' + ctorRef(C)).join('||') || 'false'
         out += 'if(!(' + test + '))_e.push(mk("instanceof",' + pathExpr(parts) + ',' + typesRef(op.types) + '))\n'
       } else if (op.type === 'typeof') {
         const test = op.types.map((t) => 'typeof ' + expr + '===' + JSON.stringify(t)).join('||')
@@ -304,12 +541,12 @@ function errorsText(ops) {
         const v = name()
         out += 'if(' + expr + '&&typeof ' + expr + "==='object'){"
         out += 'const ' + v + '=' + expr + '[' + JSON.stringify(op.key) + ']\n'
-        out += 'if(' + v + '!==undefined){\n' + emit(op.ops, v, addLit(parts, '/' + op.key)) + '}}\n'
+        out += 'if(' + v + '!==undefined){\n' + emit(op.ops, v, addLit(parts, '/' + pointer(op.key))) + '}}\n'
       } else if (op.type === 'items') {
         const k = name()
         const e = name()
         out += 'if(Array.isArray(' + expr + ')){'
-        out += 'for(let ' + k + '=0;' + k + '<' + expr + '.length;' + k + '++){'
+        out += 'for(let ' + k + '=' + op.from + ';' + k + '<' + expr + '.length;' + k + '++){'
         out += 'const ' + e + '=' + expr + '[' + k + ']\n' + emit(op.ops, e, addLit(parts, '/').concat({ v: k })) + '}}\n'
       } else if (op.type === 'prefixItems') {
         const m = name()
@@ -320,21 +557,32 @@ function errorsText(ops) {
           out += 'if(' + m + '>' + j + '){const ' + e + '=' + expr + '[' + j + ']\n' + emit(op.tuple[j], e, addLit(parts, '/' + j)) + '}\n'
         }
         out += '}\n'
+      } else if (op.type === 'additional') {
+        const k = name()
+        const e = name()
+        const at = '(' + k + ".replace(/~/g,'~0').replace(/\\//g,'~1'))"
+        out += eachKey(expr, k, op.names) + 'const ' + e + '=' + expr + '[' + k + ']\n' + emit(op.ops, e, addLit(parts, '/').concat({ v: at })) + '}\n'
+      } else if (op.type === 'has') {
+        out += hasKey(expr, op.key) + '{\n' + emit(op.ops, expr, parts) + '}\n'
+      } else if (op.type === 'call') {
+        out += 'r' + op.id + '(' + expr + ',' + pathExpr(parts) + ',_e)\n'
       }
     }
     return out
   }
 
-  return { ctors, typeLists, body: 'const _e=[]\n' + emit(ops, 'd', []) + 'return _e.length>0?_e:null\n' }
+  const body = 'const _e=[]\n' + emit(ops, 'd', []) + 'return _e.length>0?_e:null\n'
+  const own = defs.map((list, i) => list.length > 0 ? 'function r' + i + '(d,p,_e){\n' + emit(list, 'd', [{ v: 'p' }]) + '}\n' : '').join('')
+  return { ctors, typeLists, body, defs: own }
 }
 
-function buildErrorsSource(ops) {
-  const { ctors, typeLists, body } = errorsText(ops)
+function buildErrorsSource(compiled) {
+  const { ctors, typeLists, body, defs } = errorsText(compiled)
   const head = ctors.map((_, i) => 'const c' + i + '=C[' + i + ']').join('\n') + '\n' +
     typeLists.map((_, i) => 'const t' + i + '=T[' + i + ']').join('\n')
   try {
     // eslint-disable-next-line no-new-func
-    const make = new Function('C', 'T', 'mk', head + '\nreturn function(d){' + body + '}')
+    const make = new Function('C', 'T', 'mk', head + '\n' + defs + 'return function(d){' + body + '}')
     return make(ctors, typeLists, makeError)
   } catch {
     return null
@@ -486,6 +734,40 @@ KeywordResult.prototype._ataRaw = function () {
   return raw.concat(kw)
 }
 
+// The documents a $ref of the schema may reach, where the validator has any.
+function documentsOf(validator) {
+  const out = []
+  const take = (from) => {
+    if (from instanceof Map) out.push(...from.values())
+    else if (Array.isArray(from)) out.push(...from)
+    else if (from && typeof from === 'object') out.push(...Object.values(from))
+  }
+  take(validator._schemaMap)
+  take(validator._options && validator._options.schemas)
+  return out
+}
+
+// { check, errors } for a validator, or false where its schema has no custom
+// keyword. The schema is read here, at the first use and not at wrap time: the
+// validator normalizes it on first read, and a constructor registered between
+// wrapping and the first call is seen.
+function compileFor(validator) {
+  const compiled = compileSchema(validator._schemaObj, documentsOf(validator))
+  if (compiled.refused !== null) {
+    // Thrown by every call that would have passed, not once: a caller that
+    // catches the first error is not answered "valid" by the second call.
+    const refuse = () => { throw new TypeError('@ata-project/keywords: ' + compiled.refused) }
+    return { check: refuse, errors: refuse }
+  }
+  if (compiled.ops.length === 0) return false
+  const errors = buildErrorsSource(compiled) || ((data) => {
+    const out = []
+    runOps(data, compiled.ops, '', out, compiled.defs)
+    return out.length > 0 ? out : null
+  })
+  return { check: buildSource(compiled) || buildCheck(compiled.ops, compiled.defs), errors }
+}
+
 // The whole wrapper, for a validator that takes the checks itself (ata-validator
 // with _extendChecks) and has not compiled yet: one resolver, compiled on first
 // use, and nothing installed on the instance.
@@ -493,17 +775,7 @@ function registerChecks(validator) {
   let compiled = null
   validator._extendChecks(() => {
     if (compiled === null) {
-      const ops = compileNode(validator._schemaObj)
-      if (ops.length === 0) {
-        compiled = false
-      } else {
-        const errors = buildErrorsSource(ops) || ((data) => {
-          const out = []
-          runOps(data, ops, '', out)
-          return out.length > 0 ? out : null
-        })
-        compiled = { check: buildSource(ops) || buildCheck(ops), errors }
-      }
+      compiled = compileFor(validator)
     }
     return compiled || null
   })
@@ -519,24 +791,12 @@ function withKeywords(validator) {
   // between wrapping and the first call is seen. A schema with no custom
   // keyword resolves to its plain entry points at that point, and pays
   // nothing per call after.
-  let compiled = null // null: not yet; false: no custom keyword; else { ops, check }
+  let compiled = null // null: not yet; false: no custom keyword; else { check, errors }
   const compile = () => {
-    if (compiled === null) {
-      // Read the schema here, not at wrap time: the validator normalizes it
-      // on first read, and wrapping should not be what triggers that.
-      const ops = compileNode(validator._schemaObj)
-      compiled = ops.length === 0 ? false : { ops, check: buildSource(ops) || buildCheck(ops), errors: buildErrorsSource(ops) }
-    }
+    if (compiled === null) compiled = compileFor(validator)
     return compiled
   }
-
-  function keywordErrors(data) {
-    const c = compile()
-    if (c.errors) return c.errors(data)
-    const errors = []
-    runOps(data, c.ops, '', errors)
-    return errors.length > 0 ? errors : null
-  }
+  const keywordErrors = (data) => compile().errors(data)
   const check = (data) => compile().check(data)
 
   // The schema itself answers first. It rejects inside one compiled function
@@ -631,4 +891,4 @@ withKeywords.CONSTRUCTORS = CONSTRUCTORS
 module.exports = { withKeywords, CONSTRUCTORS }
 // For build.js, which hands the same text to a bundler plugin, and for the
 // differential test that holds the two error walks together.
-Object.defineProperty(module.exports, '_internals', { value: { compileNode, runOps, buildErrorsSource, checkText, errorsText, makeError }, enumerable: false })
+Object.defineProperty(module.exports, '_internals', { value: { compileSchema, runOps, buildCheck, buildSource, buildErrorsSource, checkText, errorsText, makeError }, enumerable: false })

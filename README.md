@@ -56,12 +56,12 @@ text from `@ata-project/keywords/build`:
 const { keywordSource } = require('@ata-project/keywords/build')
 
 keywordSource({ properties: { at: { instanceof: 'Date' } } })
-// { constructors: ['Date'], check: '...', errors: '...', types: [['Date']] }
+// { constructors: ['Date'], types: [['Date']], check, checkDefs, errors, errorsDefs }
 ```
 
 It answers `{ none: true }` for a schema without them, and `{ refused: '...' }`
-for `Buffer`, a constructor added to `CONSTRUCTORS`, or a built-in one replaced
-there. Then `withKeywords()` has to stay.
+for `Buffer`, a constructor added to `CONSTRUCTORS` or replaced there, and a
+place the runtime refuses. Then `withKeywords()` has to stay.
 
 Compile the validator before wrapping it if the extra checks are not needed on
 that path. Older ata versions emitted the weaker module without saying so, so
@@ -95,9 +95,10 @@ Checks `typeof data`. Supported values:
 
 ### Nested and array schemas
 
-`instanceof` and `typeof` are checked wherever they appear in the schema, not
-only on top-level properties. Nested objects (`properties`), array elements
-(`items`), and tuples (`prefixItems`) all recurse:
+`instanceof` and `typeof` are checked where the schema needs that part to hold
+for the value to be valid: `properties`, `items`, `prefixItems`,
+`additionalProperties`, `dependentSchemas`, `allOf`, and a `$ref` written as a
+pointer in the same schema (`#/$defs/date`), recursive ones included.
 
 ```js
 const v = withKeywords(new Validator({
@@ -113,6 +114,20 @@ const v = withKeywords(new Validator({
 v.validate({ images: [{ takenAt: new Date() }] })   // valid
 v.validate({ images: [{ takenAt: 'nope' }] })        // invalid, path /images/0/takenAt
 ```
+
+### Where they are refused
+
+Under `anyOf`, `oneOf`, `not`, `if`/`then`/`else`, `contains`,
+`patternProperties` (and `additionalProperties` beside it), `propertyNames` and
+the `unevaluated` keywords, whether the value passes depends on which part of
+the schema holds. This package does not decide that. A schema with
+`instanceof` or `typeof` there throws a TypeError that names the place, on
+every call that would have passed the value. The same goes for a keyword that
+may stand behind a `$ref` this package does not follow (an `$anchor`, an `$id`,
+another document) and for a name `CONSTRUCTORS` does not have.
+
+Up to 0.3.4 all of these were accepted without the check, and so was a keyword
+under `$ref`, `allOf`, `additionalProperties` or `dependentSchemas`.
 
 ### Which calls are checked
 
