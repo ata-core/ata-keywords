@@ -1,6 +1,6 @@
 {
   "name": "@ata-project/keywords",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Custom keywords for ata-validator: instanceof and typeof.",
   "main": "index.js",
   "types": "index.d.ts",
