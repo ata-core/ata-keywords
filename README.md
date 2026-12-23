@@ -49,6 +49,20 @@ toStandaloneModule: this validator enforces checks that are not in its schema,
 so a standalone module would be weaker than the validator it came from.
 ```
 
+`@ata-project/unplugin` can write both keywords into a page. It takes their
+text from `@ata-project/keywords/build`:
+
+```js
+const { keywordSource } = require('@ata-project/keywords/build')
+
+keywordSource({ properties: { at: { instanceof: 'Date' } } })
+// { constructors: ['Date'], check: '...', errors: '...', types: [['Date']] }
+```
+
+It answers `{ none: true }` for a schema without them, and `{ refused: '...' }`
+for `Buffer`, a constructor added to `CONSTRUCTORS`, or a built-in one replaced
+there. Then `withKeywords()` has to stay.
+
 Compile the validator before wrapping it if the extra checks are not needed on
 that path. Older ata versions emitted the weaker module without saying so, so
 this needs ata-validator 1.20.0 or newer to be reported.
