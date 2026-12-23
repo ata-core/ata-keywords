@@ -197,7 +197,7 @@ function buildCheck(ops) {
 // property reads, and the constructors become locals, so a call runs straight
 // through with no dispatch and no closure per node. Environments that block
 // code generation fall back to buildCheck above, which answers identically.
-function buildSource(ops) {
+function checkText(ops) {
   const ctors = []
   let n = 0
   const name = () => '_' + n++
@@ -241,11 +241,15 @@ function buildSource(ops) {
     return out
   }
 
-  const body = emit(ops, 'd')
+  return { ctors, body: emit(ops, 'd') + 'return true\n' }
+}
+
+function buildSource(ops) {
+  const { ctors, body } = checkText(ops)
   const head = ctors.map((_, i) => 'const c' + i + '=C[' + i + ']').join('\n')
   try {
     // eslint-disable-next-line no-new-func
-    const make = new Function('C', head + '\nreturn function(d){\n' + body + 'return true\n}')
+    const make = new Function('C', head + '\nreturn function(d){\n' + body + '}')
     return make(ctors)
   } catch {
     // Content-Security-Policy, or any other place new Function is refused.
@@ -259,7 +263,7 @@ function buildSource(ops) {
 // dozen nested values was most of what reading the keyword errors cost. Here
 // the path is a list of literal parts and loop indexes that is only joined
 // when an error is pushed. The output is runOps' output, error for error.
-function buildErrorsSource(ops) {
+function errorsText(ops) {
   const ctors = []
   const typeLists = []
   let n = 0
@@ -321,12 +325,16 @@ function buildErrorsSource(ops) {
     return out
   }
 
-  const body = emit(ops, 'd', [])
+  return { ctors, typeLists, body: 'const _e=[]\n' + emit(ops, 'd', []) + 'return _e.length>0?_e:null\n' }
+}
+
+function buildErrorsSource(ops) {
+  const { ctors, typeLists, body } = errorsText(ops)
   const head = ctors.map((_, i) => 'const c' + i + '=C[' + i + ']').join('\n') + '\n' +
     typeLists.map((_, i) => 'const t' + i + '=T[' + i + ']').join('\n')
   try {
     // eslint-disable-next-line no-new-func
-    const make = new Function('C', 'T', 'mk', head + '\nreturn function(d){const _e=[]\n' + body + 'return _e.length>0?_e:null\n}')
+    const make = new Function('C', 'T', 'mk', head + '\nreturn function(d){' + body + '}')
     return make(ctors, typeLists, makeError)
   } catch {
     return null
@@ -621,5 +629,6 @@ function withKeywords(validator) {
 withKeywords.CONSTRUCTORS = CONSTRUCTORS
 
 module.exports = { withKeywords, CONSTRUCTORS }
-// For the differential test only: the two error walks it holds together.
-Object.defineProperty(module.exports, '_internals', { value: { compileNode, runOps, buildErrorsSource }, enumerable: false })
+// For build.js, which hands the same text to a bundler plugin, and for the
+// differential test that holds the two error walks together.
+Object.defineProperty(module.exports, '_internals', { value: { compileNode, runOps, buildErrorsSource, checkText, errorsText, makeError }, enumerable: false })

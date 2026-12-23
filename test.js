@@ -328,4 +328,40 @@ function ok(name, cond) {
   }
 }
 
+// build.js: the text a bundler plugin writes answers as withKeywords() does,
+// and a schema it cannot write for every platform is refused by name.
+{
+  const { keywordSource, makeError } = require('./build.js')
+  const run = (src) => {
+    const C = src.constructors.map((n) => globalThis[n])
+    const named = (l, v) => v.map((_, i) => 'const ' + l + i + '=' + l.toUpperCase() + '[' + i + '];').join('')
+    return {
+      check: new Function('C', named('c', C) + 'return function(d){' + src.check + '}')(C),
+      errors: new Function('C', 'T', 'mk', named('c', C) + named('t', src.types) + 'return function(d){' + src.errors + '}')(C, src.types, makeError),
+    }
+  }
+  const schema = { properties: { at: { instanceof: 'Date' }, k: { typeof: ['string', 'bigint'] }, list: { items: { properties: { r: { instanceof: ['RegExp', 'Date'] } } } }, pair: { prefixItems: [{}, { instanceof: 'Map' }] } } }
+  const v = withKeywords(new Validator(schema))
+  const { check, errors } = run(keywordSource(schema))
+  const inherited = Object.create({ at: {} })
+  const docs = [{}, { at: new Date() }, { at: {} }, { k: 5 }, { k: 5n }, { list: [{ r: /x/ }, { r: 1 }, {}] }, { pair: [1, new Map()] }, { pair: [1, 2] }, { at: 1, k: 1, pair: [0, 0] }, null, 5, [], inherited]
+  let refused = 0
+  for (const d of docs) {
+    const r = v.validate(d)
+    assert.strictEqual(check(d), r.valid)
+    assert.strictEqual(JSON.stringify(errors(d) || []), JSON.stringify(r.valid ? [] : r.errors))
+    if (!r.valid) refused++
+  }
+  ok('the written check answers as withKeywords()', refused >= 6)
+  ok('a schema with no keyword says so', keywordSource({ properties: { a: { type: 'string' } } }).none === true && keywordSource(true).none === true)
+  for (const name of ['Buffer', 'MyClass', 'toString', 'date']) {
+    ok(name + ' is refused', typeof keywordSource({ items: { properties: { a: { instanceof: ['Date', name] } } } }).refused === 'string')
+  }
+  const { CONSTRUCTORS } = require('./index.js')
+  const D = CONSTRUCTORS.Date
+  CONSTRUCTORS.Date = class Mine {}
+  ok('a replaced constructor is refused', typeof keywordSource({ instanceof: 'Date' }).refused === 'string')
+  CONSTRUCTORS.Date = D
+}
+
 console.log('ata-keywords: ' + passed + ' assertions passed')
