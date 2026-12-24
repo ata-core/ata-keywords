@@ -576,6 +576,22 @@ function errorsText({ ops, defs }) {
   return { ctors, typeLists, body, defs: own }
 }
 
+// makeError with what depends only on the schema written once, when the walk
+// is compiled, and not for each error.
+function textOf(types) {
+  const expected = types.join(' | ')
+  return { expected, instanceof: 'expected instanceof ' + expected, typeof: 'expected typeof ' + expected }
+}
+function errorFrom(keyword, path, text) {
+  return {
+    keyword,
+    instancePath: path,
+    schemaPath: '',
+    params: { expected: text.expected },
+    message: keyword === 'instanceof' ? text.instanceof : text.typeof,
+  }
+}
+
 function buildErrorsSource(compiled) {
   const { ctors, typeLists, body, defs } = errorsText(compiled)
   const head = ctors.map((_, i) => 'const c' + i + '=C[' + i + ']').join('\n') + '\n' +
@@ -583,7 +599,7 @@ function buildErrorsSource(compiled) {
   try {
     // eslint-disable-next-line no-new-func
     const make = new Function('C', 'T', 'mk', head + '\n' + defs + 'return function(d){' + body + '}')
-    return make(ctors, typeLists, makeError)
+    return make(ctors, typeLists.map(textOf), errorFrom)
   } catch {
     return null
   }
