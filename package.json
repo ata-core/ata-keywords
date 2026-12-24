@@ -13,7 +13,7 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node test.js && node test-positions.js && npm run test:types",
+    "test": "node test.js && node test-positions.js && node test-woven.js && npm run test:types",
     "test:types": "tsc --noEmit -p tsconfig.json"
   },
   "repository": {
