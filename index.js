@@ -481,6 +481,62 @@ function checkText({ ops, defs }) {
   return { ctors, body, defs: own }
 }
 
+// Where in the schema the checks belong, for an engine that writes them into
+// its own walk: { schema, root, names, values, nodes }. `root` is a copy of the
+// schema in which every place a check stands is an object of its own, so that
+// the engine can tell a place it missed from one it wrote, and `nodes` leads
+// from such an object to the text that checks a value held to it. A second walk over the document is
+// what that saves. Null where the two walks could part: only `properties` and
+// `items` are followed, and through a property only when it is required, since
+// the engine takes an inherited value as absent and the walk here reads it.
+function wovenOf(root, compiled) {
+  const values = []
+  const nodes = new Map()
+  const test = (op, expr) => {
+    if (op.type === 'typeof') return op.types.map((t) => 'typeof ' + expr + '===' + JSON.stringify(t)).join('||')
+    return op.ctors.map((C) => {
+      let i = values.indexOf(C)
+      if (i === -1) i = values.push(C) - 1
+      return expr + ' instanceof _xt' + i
+    }).join('||') || 'false'
+  }
+  const leaf = (op) => op.type === 'instanceof' || op.type === 'typeof'
+  const visit = (from, list) => {
+    const node = { ...from }
+    // A node held in two places is one definition. No reference is followed
+    // here, so none of them can lead back into itself.
+    const ops = list.length === 1 && list[0].type === 'call' ? compiled.defs[list[0].id] : list
+    for (const k of ['$ref', '$dynamicRef', '$recursiveRef', 'allOf', 'dependentSchemas', 'dependencies']) if (node[k] !== undefined) return null
+    const parts = []
+    for (const op of ops) {
+      if (leaf(op)) parts.push((v) => 'if(!(' + test(op, v) + '))return false')
+      else if (op.type === 'prop') {
+        const at = JSON.stringify(op.key)
+        const always = Array.isArray(node.required) && node.required.includes(op.key) && node.type === 'object'
+        const sub = own(node.properties, op.key) ? node.properties[op.key] : null
+        if (always && isNode(sub)) {
+          const copy = visit(sub, op.ops)
+          if (copy === null) return null
+          node.properties = { ...node.properties, [op.key]: copy }
+        } else if (op.ops.every(leaf)) {
+          parts.push((v) => 'if(' + v + '!==null&&typeof ' + v + "==='object'){const _xv=" + v + '[' + at + '];if(_xv!==undefined&&!(' + op.ops.map((o) => '(' + test(o, '_xv') + ')').join('&&') + '))return false}')
+        } else return null
+      } else {
+        if (op.type !== 'items' || op.from !== 0 || !isNode(node.items)) return null
+        node.items = visit(node.items, op.ops)
+        if (node.items === null) return null
+      }
+    }
+    if (parts.length > 0) nodes.set(node, (v) => parts.map((f) => f(v)).join('\n'))
+    return node
+  }
+  const copy = visit(root, compiled.ops)
+  if (copy === null) return null
+  // Written once here, so that the names are known before the engine asks.
+  for (const f of nodes.values()) f('d')
+  return { schema: root, root: copy, names: values.map((_, i) => '_xt' + i), values, nodes }
+}
+
 function buildSource(compiled) {
   const { ctors, body, defs } = checkText(compiled)
   const head = ctors.map((_, i) => 'const c' + i + '=C[' + i + ']').join('\n')
@@ -565,15 +621,35 @@ function errorsText({ ops, defs }) {
       } else if (op.type === 'has') {
         out += hasKey(expr, op.key) + '{\n' + emit(op.ops, expr, parts) + '}\n'
       } else if (op.type === 'call') {
-        out += 'r' + op.id + '(' + expr + ',' + pathExpr(parts) + ',_e)\n'
+        // The call takes the path as text, made for every item it is asked
+        // about; written in place, a path is only made for an error.
+        if (short(defs[op.id])) out += emit(defs[op.id], expr, parts)
+        else out += 'r' + op.id + '(' + expr + ',' + pathExpr(parts) + ',_e)\n'
       }
     }
     return out
   }
 
+  const short = (list) => list.length <= 3 && list.every((o) => o.type === 'instanceof' || o.type === 'typeof' || (o.type === 'prop' && o.ops.length === 1 && short(o.ops)))
   const body = 'const _e=[]\n' + emit(ops, 'd', []) + 'return _e.length>0?_e:null\n'
-  const own = defs.map((list, i) => list.length > 0 ? 'function r' + i + '(d,p,_e){\n' + emit(list, 'd', [{ v: 'p' }]) + '}\n' : '').join('')
+  const own = defs.map((list, i) => list.length > 0 && !short(list) ? 'function r' + i + '(d,p,_e){\n' + emit(list, 'd', [{ v: 'p' }]) + '}\n' : '').join('')
   return { ctors, typeLists, body, defs: own }
+}
+
+// makeError with what depends only on the schema written once, when the walk
+// is compiled, and not for each error.
+function textOf(types) {
+  const expected = types.join(' | ')
+  return { expected, instanceof: 'expected instanceof ' + expected, typeof: 'expected typeof ' + expected }
+}
+function errorFrom(keyword, path, text) {
+  return {
+    keyword,
+    instancePath: path,
+    schemaPath: '',
+    params: { expected: text.expected },
+    message: keyword === 'instanceof' ? text.instanceof : text.typeof,
+  }
 }
 
 function buildErrorsSource(compiled) {
@@ -583,7 +659,7 @@ function buildErrorsSource(compiled) {
   try {
     // eslint-disable-next-line no-new-func
     const make = new Function('C', 'T', 'mk', head + '\n' + defs + 'return function(d){' + body + '}')
-    return make(ctors, typeLists, makeError)
+    return make(ctors, typeLists.map(textOf), errorFrom)
   } catch {
     return null
   }
@@ -765,7 +841,9 @@ function compileFor(validator) {
     runOps(data, compiled.ops, '', out, compiled.defs)
     return out.length > 0 ? out : null
   })
-  return { check: buildSource(compiled) || buildCheck(compiled.ops, compiled.defs), errors }
+  const check = buildSource(compiled) || buildCheck(compiled.ops, compiled.defs)
+  check.woven = wovenOf(validator._schemaObj, compiled)
+  return { check, errors }
 }
 
 // The whole wrapper, for a validator that takes the checks itself (ata-validator
@@ -891,4 +969,4 @@ withKeywords.CONSTRUCTORS = CONSTRUCTORS
 module.exports = { withKeywords, CONSTRUCTORS }
 // For build.js, which hands the same text to a bundler plugin, and for the
 // differential test that holds the two error walks together.
-Object.defineProperty(module.exports, '_internals', { value: { compileSchema, runOps, buildCheck, buildSource, buildErrorsSource, checkText, errorsText, makeError }, enumerable: false })
+Object.defineProperty(module.exports, '_internals', { value: { compileSchema, runOps, buildCheck, buildSource, buildErrorsSource, checkText, errorsText, makeError, wovenOf }, enumerable: false })
